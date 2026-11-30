@@ -1,0 +1,373 @@
+package com.innoboard.paymentservice.integration;
+
+import com.github.tomakehurst.wiremock.WireMockServer;
+import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import com.innoboard.paymentservice.domain.PaymentEntity;
+import com.innoboard.paymentservice.domain.PaymentStatus;
+import com.innoboard.paymentservice.event.PaymentCompletedEvent;
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+class PaymentApiIntegrationTest extends IntegrationTestBase {
+
+    static final WireMockServer RANDOM_API = new WireMockServer(WireMockConfiguration.options().dynamicPort());
+
+    static {
+        RANDOM_API.start();
+    }
+
+    @DynamicPropertySource
+    static void externalDependencies(DynamicPropertyRegistry registry) {
+        registry.add("app.services.random-number-url", RANDOM_API::baseUrl);
+    }
+
+    @BeforeEach
+    void resetRandomApi() {
+        RANDOM_API.resetAll();
+    }
+
+    private RequestPostProcessor userToken(long userId) {
+        return jwt()
+                .jwt(jwt -> jwt.claim("user_id", userId))
+                .authorities(new SimpleGrantedAuthority("ROLE_USER"));
+    }
+
+    private RequestPostProcessor adminToken(long userId) {
+        return jwt()
+                .jwt(jwt -> jwt.claim("user_id", userId))
+                .authorities(new SimpleGrantedAuthority("ROLE_ADMIN"));
+    }
+
+    private void stubNumber(String body) {
+        stubFailure(200, body);
+    }
+
+    private void stubFailure(int status, String body) {
+        RANDOM_API.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(
+                        com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo("/"))
+                .willReturn(com.github.tomakehurst.wiremock.client.WireMock.aResponse()
+                        .withStatus(status).withBody(body)));
+    }
+
+    @Test
+    void createPaymentReturnsAcceptedWithPendingThenFinalizesAsynchronously() throws Exception {
+        stubNumber("42");
+
+        mockMvc.perform(post("/api/payments")
+                        .with(userToken(1L))
+                        .contentType("application/json")
+                        .content("""
+                                {"orderId":"order-it-1","paymentAmount":149.99}
+                                """))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.id").isNotEmpty())
+                .andExpect(jsonPath("$.orderId").value("order-it-1"))
+                .andExpect(jsonPath("$.userId").value(1))
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.paymentAmount").value(149.99));
+
+        await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
+                .until(() -> paymentRepository.findPayments(1L, null, null,
+                        org.springframework.data.domain.PageRequest.of(0, 10)).stream()
+                        .anyMatch(p -> p.getStatus() == PaymentStatus.SUCCESS));
+
+        List<PaymentEntity> stored = paymentRepository.findPayments(1L, null, null,
+                org.springframework.data.domain.PageRequest.of(0, 10)).getContent();
+        assertThat(stored).hasSize(1);
+        assertThat(stored.getFirst().getPaymentAmount()).isEqualByComparingTo("149.99");
+    }
+
+    @Test
+    void createPaymentPublishesSingleFinalEventToKafka() throws Exception {
+        stubNumber("7");
+
+        mockMvc.perform(post("/api/payments")
+                        .with(userToken(1L))
+                        .contentType("application/json")
+                        .content("""
+                                {"orderId":"order-it-2","paymentAmount":10.00}
+                                """))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("PENDING"));
+
+        List<PaymentCompletedEvent> orderEvents =
+                consumePaymentCompletedEvents(event -> "order-it-2".equals(event.orderId()));
+        assertThat(orderEvents).hasSize(1);
+        assertThat(orderEvents.getFirst().type()).isEqualTo(PaymentCompletedEvent.PAYMENT_COMPLETED);
+        assertThat(orderEvents.getFirst().status()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(orderEvents.getFirst().userId()).isEqualTo(1L);
+        assertThat(orderEvents.getFirst().paymentAmount()).isEqualByComparingTo("10.00");
+    }
+
+    @Test
+    void createPaymentMarksFailedWhenRandomApiIsDown() throws Exception {
+        stubFailure(500, "boom");
+
+        mockMvc.perform(post("/api/payments")
+                        .with(userToken(1L))
+                        .contentType("application/json")
+                        .content("""
+                                {"orderId":"order-it-3","paymentAmount":5.00}
+                                """))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("PENDING"));
+
+        await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
+                .until(() -> paymentRepository.findPayments(1L, null, null,
+                        org.springframework.data.domain.PageRequest.of(0, 10)).stream()
+                        .allMatch(p -> p.getStatus() == PaymentStatus.FAILED));
+    }
+
+    @Test
+    void createPaymentRequiresAuthentication() throws Exception {
+        mockMvc.perform(post("/api/payments")
+                        .contentType("application/json")
+                        .content("""
+                                {"orderId":"order-it-1","paymentAmount":10}
+                                """))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void createPaymentRejectsBlankOrderId() throws Exception {
+        mockMvc.perform(post("/api/payments")
+                        .with(userToken(1L))
+                        .contentType("application/json")
+                        .content("""
+                                {"orderId":"","paymentAmount":10}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.orderId").isNotEmpty());
+
+        assertThat(paymentRepository.findAll()).isEmpty();
+    }
+
+    @Test
+    void createPaymentRejectsNonPositiveAmount() throws Exception {
+        mockMvc.perform(post("/api/payments")
+                        .with(userToken(1L))
+                        .contentType("application/json")
+                        .content("""
+                                {"orderId":"order-it-1","paymentAmount":-5}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.paymentAmount").isNotEmpty());
+
+        assertThat(paymentRepository.findAll()).isEmpty();
+    }
+
+    @Test
+    void createPaymentRejectsMalformedJson() throws Exception {
+        mockMvc.perform(post("/api/payments")
+                        .with(userToken(1L))
+                        .contentType("application/json")
+                        .content("{not-json"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Malformed request body"));
+    }
+
+    @Test
+    void createPaymentRejectsUnsupportedMediaType() throws Exception {
+        mockMvc.perform(post("/api/payments")
+                        .with(userToken(1L))
+                        .contentType("text/plain")
+                        .content("plain body"))
+                .andExpect(status().isUnsupportedMediaType());
+    }
+
+    @Test
+    void getPaymentByIdReturnsForOwner() throws Exception {
+        paymentRepository.save(payment(1L, "order-a", PaymentStatus.SUCCESS, "100.00"));
+
+        mockMvc.perform(get("/api/payments/{id}", findOnlyPaymentId())
+                        .with(userToken(1L)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.orderId").value("order-a"));
+    }
+
+    @Test
+    void getPaymentByIdReturns404ForMissingPayment() throws Exception {
+        mockMvc.perform(get("/api/payments/{id}", "no-such-id")
+                        .with(userToken(1L)))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("Payment not found: no-such-id"));
+    }
+
+    @Test
+    void getPaymentByIdReturns403ForAnotherUsersPayment() throws Exception {
+        paymentRepository.save(payment(2L, "order-a", PaymentStatus.SUCCESS, "100.00"));
+
+        mockMvc.perform(get("/api/payments/{id}", findOnlyPaymentId())
+                        .with(userToken(1L)))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void getPaymentByIdAllowsAdminToReadAnyPayment() throws Exception {
+        paymentRepository.save(payment(2L, "order-a", PaymentStatus.SUCCESS, "100.00"));
+
+        mockMvc.perform(get("/api/payments/{id}", findOnlyPaymentId())
+                        .with(adminToken(1L)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.userId").value(2));
+    }
+
+    @Test
+    void getAllPaymentsForUserIsPaginatedAndForcedToOwnPayments() throws Exception {
+        paymentRepository.saveAll(List.of(
+                payment(1L, "order-a", PaymentStatus.SUCCESS, "100.00"),
+                payment(1L, "order-b", PaymentStatus.FAILED, "200.00"),
+                payment(2L, "order-c", PaymentStatus.SUCCESS, "300.00")));
+
+        mockMvc.perform(get("/api/payments")
+                        .with(userToken(1L))
+                        .param("userId", "2")
+                        .param("page", "0")
+                        .param("size", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(2))
+                .andExpect(jsonPath("$.content[0].orderId").value("order-a"));
+
+        mockMvc.perform(get("/api/payments")
+                        .with(userToken(1L))
+                        .param("status", "SUCCESS"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].orderId").value("order-a"));
+    }
+
+    @Test
+    void getAllPaymentsForAdminCanFilterByAnyUser() throws Exception {
+        paymentRepository.saveAll(List.of(
+                payment(1L, "order-a", PaymentStatus.SUCCESS, "100.00"),
+                payment(2L, "order-c", PaymentStatus.SUCCESS, "300.00")));
+
+        mockMvc.perform(get("/api/payments")
+                        .with(adminToken(9L))
+                        .param("userId", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].orderId").value("order-c"));
+    }
+
+    @Test
+    void getAllPaymentsRejectsUnknownStatusParameter() throws Exception {
+        mockMvc.perform(get("/api/payments")
+                        .with(userToken(1L))
+                        .param("status", "FOO"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid value for parameter 'status'"));
+    }
+
+    @Test
+    void summaryByUserCountsSuccessPaymentsOnly() throws Exception {
+        paymentRepository.saveAll(List.of(
+                payment(1L, "order-a", PaymentStatus.SUCCESS, Instant.parse("2026-03-01T00:00:00Z"), "100.00"),
+                payment(1L, "order-b", PaymentStatus.FAILED, Instant.parse("2026-03-02T00:00:00Z"), "50.00"),
+                payment(1L, "order-c", PaymentStatus.SUCCESS, Instant.parse("2026-09-01T00:00:00Z"), "999.00")));
+
+        mockMvc.perform(get("/api/payments/users/{userId}/summary", 1L)
+                        .with(userToken(1L))
+                        .param("from", "2026-03-01T00:00:00Z")
+                        .param("to", "2026-03-31T00:00:00Z"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").value(100.00));
+    }
+
+    @Test
+    void summaryByUserRejectsForeignUserForNonAdmin() throws Exception {
+        mockMvc.perform(get("/api/payments/users/{userId}/summary", 2L)
+                        .with(userToken(1L))
+                        .param("from", "2026-03-01T00:00:00Z")
+                        .param("to", "2026-03-31T00:00:00Z"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void summaryByUserAllowsAdminToReadAnyUser() throws Exception {
+        paymentRepository.save(payment(2L, "order-a", PaymentStatus.SUCCESS,
+                Instant.parse("2026-03-01T00:00:00Z"), "77.00"));
+
+        mockMvc.perform(get("/api/payments/users/{userId}/summary", 2L)
+                        .with(adminToken(1L))
+                        .param("from", "2026-03-01T00:00:00Z")
+                        .param("to", "2026-03-31T00:00:00Z"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").value(77.00));
+    }
+
+    @Test
+    void summaryAllUsersIsAdminOnly() throws Exception {
+        paymentRepository.saveAll(List.of(
+                payment(1L, "order-a", PaymentStatus.SUCCESS, Instant.parse("2026-03-01T00:00:00Z"), "100.00"),
+                payment(2L, "order-b", PaymentStatus.FAILED, Instant.parse("2026-03-02T00:00:00Z"), "75.50")));
+
+        mockMvc.perform(get("/api/payments/summary")
+                        .with(adminToken(1L))
+                        .param("from", "2026-03-01T00:00:00Z")
+                        .param("to", "2026-03-31T00:00:00Z"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").value(100.00));
+
+        mockMvc.perform(get("/api/payments/summary")
+                        .with(userToken(1L))
+                        .param("from", "2026-03-01T00:00:00Z")
+                        .param("to", "2026-03-31T00:00:00Z"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void sumsRejectReversedRange() throws Exception {
+        mockMvc.perform(get("/api/payments/users/{userId}/summary", 1L)
+                        .with(userToken(1L))
+                        .param("from", "2026-03-31T00:00:00Z")
+                        .param("to", "2026-03-01T00:00:00Z"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("'from' must not be after 'to'"));
+
+        mockMvc.perform(get("/api/payments/summary")
+                        .with(adminToken(1L))
+                        .param("from", "2026-03-31T00:00:00Z")
+                        .param("to", "2026-03-01T00:00:00Z"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("'from' must not be after 'to'"));
+    }
+
+    private String findOnlyPaymentId() {
+        List<PaymentEntity> all = paymentRepository.findAll();
+        assertThat(all).hasSize(1);
+        return all.getFirst().getId();
+    }
+
+    private PaymentEntity payment(Long userId, String orderId, PaymentStatus status, String amount) {
+        return payment(userId, orderId, status, Instant.now(), amount);
+    }
+
+    private PaymentEntity payment(Long userId, String orderId, PaymentStatus status, Instant timestamp, String amount) {
+        return PaymentEntity.builder()
+                .userId(userId)
+                .orderId(orderId)
+                .status(status)
+                .timestamp(timestamp)
+                .paymentAmount(new BigDecimal(amount))
+                .build();
+    }
+
+}
