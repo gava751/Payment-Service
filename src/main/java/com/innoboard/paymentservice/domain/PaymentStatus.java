@@ -1,7 +1,7 @@
 package com.innoboard.paymentservice.domain;
 
 public enum PaymentStatus {
-    IN_PROGRESS,
+    PENDING,
     SUCCESS,
     FAILED
 }

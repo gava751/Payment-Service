@@ -19,7 +19,7 @@ import java.time.Instant;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -45,12 +45,12 @@ class PaymentFinalizationProcessorTest {
         processor = new PaymentFinalizationProcessor(paymentRepository, randomNumberClient, paymentEventPublisher);
     }
 
-    private PaymentEntity inProgressPayment() {
+    private PaymentEntity pendingPayment() {
         return PaymentEntity.builder()
                 .id(PAYMENT_ID)
                 .orderId("order-1")
-                .userId("1")
-                .status(PaymentStatus.IN_PROGRESS)
+                .userId(1L)
+                .status(PaymentStatus.PENDING)
                 .timestamp(Instant.now())
                 .paymentAmount(new BigDecimal("100.00"))
                 .build();
@@ -58,7 +58,7 @@ class PaymentFinalizationProcessorTest {
 
     @Test
     void evenNumberFinalizesPaymentAsSuccessAndPublishesEvent() {
-        PaymentEntity payment = inProgressPayment();
+        PaymentEntity payment = pendingPayment();
         when(paymentRepository.findById(PAYMENT_ID)).thenReturn(Optional.of(payment));
         when(randomNumberClient.getRandomNumber()).thenReturn(42);
 
@@ -72,7 +72,7 @@ class PaymentFinalizationProcessorTest {
 
     @Test
     void oddNumberFinalizesPaymentAsFailedAndPublishesEvent() {
-        PaymentEntity payment = inProgressPayment();
+        PaymentEntity payment = pendingPayment();
         when(paymentRepository.findById(PAYMENT_ID)).thenReturn(Optional.of(payment));
         when(randomNumberClient.getRandomNumber()).thenReturn(7);
 
@@ -85,16 +85,37 @@ class PaymentFinalizationProcessorTest {
     }
 
     @Test
-    void randomApiFailureLeavesPaymentInProgress() {
-        PaymentEntity payment = inProgressPayment();
+    void randomApiFailureRetriesThenMarksPaymentFailedAndPublishesEvent() {
+        PaymentEntity payment = pendingPayment();
         when(paymentRepository.findById(PAYMENT_ID)).thenReturn(Optional.of(payment));
-        when(randomNumberClient.getRandomNumber()).thenThrow(new RandomNumberServiceUnavailableException());
+        when(randomNumberClient.getRandomNumber())
+                .thenThrow(new RandomNumberServiceUnavailableException())
+                .thenThrow(new RandomNumberServiceUnavailableException())
+                .thenThrow(new RandomNumberServiceUnavailableException());
 
         processor.finalizePayment(PAYMENT_ID);
 
-        verifyNoInteractions(paymentEventPublisher);
-        verify(paymentRepository).findById(PAYMENT_ID);
-        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.IN_PROGRESS);
+        verify(randomNumberClient, times(PaymentFinalizationProcessor.MAX_ATTEMPTS)).getRandomNumber();
+        ArgumentCaptor<PaymentEntity> saveCaptor = ArgumentCaptor.forClass(PaymentEntity.class);
+        verify(paymentRepository).save(saveCaptor.capture());
+        assertThat(saveCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.FAILED);
+        verify(paymentEventPublisher).publish(saveCaptor.getValue());
+    }
+
+    @Test
+    void randomApiSucceedsAfterRetry() {
+        PaymentEntity payment = pendingPayment();
+        when(paymentRepository.findById(PAYMENT_ID)).thenReturn(Optional.of(payment));
+        when(randomNumberClient.getRandomNumber())
+                .thenThrow(new RandomNumberServiceUnavailableException())
+                .thenReturn(42);
+
+        processor.finalizePayment(PAYMENT_ID);
+
+        ArgumentCaptor<PaymentEntity> saveCaptor = ArgumentCaptor.forClass(PaymentEntity.class);
+        verify(paymentRepository).save(saveCaptor.capture());
+        assertThat(saveCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.SUCCESS);
+        verify(paymentEventPublisher).publish(saveCaptor.getValue());
     }
 
     @Test

@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -40,7 +41,7 @@ class PaymentEventPublisherTest {
         return PaymentEntity.builder()
                 .id("pay-1")
                 .orderId("order-1")
-                .userId("1")
+                .userId(1L)
                 .status(status)
                 .timestamp(Instant.parse("2026-11-21T12:00:00Z"))
                 .paymentAmount(new BigDecimal("100.50"))
@@ -48,19 +49,21 @@ class PaymentEventPublisherTest {
     }
 
     @Test
-    void publishesJsonEventKeyedByOrderId() {
+    void publishesCompletedEventWithTypeKeyedByOrderId() {
         when(kafkaTemplate.send(anyString(), anyString(), any(String.class)))
                 .thenReturn(CompletableFuture.completedFuture(null));
 
-        publisher.publish(payment(PaymentStatus.IN_PROGRESS));
+        publisher.publish(payment(PaymentStatus.SUCCESS));
 
         ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
-        org.mockito.Mockito.verify(kafkaTemplate).send(eq(PAYMENT_EVENTS_TOPIC), eq("order-1"), payloadCaptor.capture());
-        CreatePaymentEvent event = new ObjectMapper().readValue(payloadCaptor.getValue(), CreatePaymentEvent.class);
+        verify(kafkaTemplate).send(eq(PAYMENT_EVENTS_TOPIC), eq("order-1"), payloadCaptor.capture());
+        PaymentCompletedEvent event = new ObjectMapper()
+                .readValue(payloadCaptor.getValue(), PaymentCompletedEvent.class);
+        assertThat(event.type()).isEqualTo(PaymentCompletedEvent.PAYMENT_COMPLETED);
         assertThat(event.paymentId()).isEqualTo("pay-1");
         assertThat(event.orderId()).isEqualTo("order-1");
-        assertThat(event.userId()).isEqualTo("1");
-        assertThat(event.status()).isEqualTo(PaymentStatus.IN_PROGRESS);
+        assertThat(event.userId()).isEqualTo(1L);
+        assertThat(event.status()).isEqualTo(PaymentStatus.SUCCESS);
         assertThat(event.timestamp()).isEqualTo(Instant.parse("2026-11-21T12:00:00Z"));
         assertThat(event.paymentAmount()).isEqualByComparingTo("100.50");
     }
@@ -70,7 +73,7 @@ class PaymentEventPublisherTest {
         when(kafkaTemplate.send(anyString(), anyString(), any(String.class)))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
 
-        assertThatCode(() -> publisher.publish(payment(PaymentStatus.SUCCESS)))
+        assertThatCode(() -> publisher.publish(payment(PaymentStatus.FAILED)))
                 .doesNotThrowAnyException();
     }
 }

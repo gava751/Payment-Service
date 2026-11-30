@@ -1,11 +1,16 @@
 package com.innoboard.paymentservice.integration;
 
+import com.innoboard.paymentservice.event.PaymentCompletedEvent;
 import com.innoboard.paymentservice.repository.PaymentRepository;
-import java.io.IOException;
-import okhttp3.mockwebserver.Dispatcher;
-import okhttp3.mockwebserver.MockResponse;
-import okhttp3.mockwebserver.MockWebServer;
-import okhttp3.mockwebserver.RecordedRequest;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Properties;
+import java.util.UUID;
+import java.util.function.Predicate;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -17,52 +22,31 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
+import tools.jackson.databind.ObjectMapper;
+
+import static org.awaitility.Awaitility.await;
 
 @SpringBootTest
 @AutoConfigureMockMvc
 @Testcontainers
 public abstract class IntegrationTestBase {
 
+    private static final String PAYMENT_EVENTS_TOPIC = "payment-events";
+
     static final MongoDBContainer MONGO = new MongoDBContainer("mongo:8.0");
 
-    static final MockWebServer USER_SERVICE_MOCK = new MockWebServer();
+    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:4.0.0");
 
     static {
         MONGO.start();
-        USER_SERVICE_MOCK.setDispatcher(new Dispatcher() {
-            @Override
-            public MockResponse dispatch(RecordedRequest request) {
-                String path = request.getPath();
-                if (path != null && path.startsWith("/internal/users/by-email")) {
-                    if (path.contains("unknown")) {
-                        return new MockResponse().setResponseCode(404);
-                    }
-                    if (path.contains("down")) {
-                        return new MockResponse().setResponseCode(500);
-                    }
-                    return new MockResponse()
-                            .setResponseCode(200)
-                            .setHeader("Content-Type", "application/json")
-                            .setBody("""
-                                    {"id":1,"name":"Ivan","surname":"Ivanov","birthDate":"1990-05-10",
-                                    "email":"user@example.com","active":true}
-                                    """);
-                }
-                return new MockResponse().setResponseCode(404);
-            }
-        });
-        try {
-            USER_SERVICE_MOCK.start();
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to start User Service mock", e);
-        }
+        KAFKA.start();
     }
 
     @DynamicPropertySource
-    static void mongoProperties(DynamicPropertyRegistry registry) {
+    static void containerProperties(DynamicPropertyRegistry registry) {
         registry.add("spring.mongodb.uri", () -> MONGO.getReplicaSetUrl("payment_service"));
-        registry.add("app.services.user-url", () -> "http://localhost:" + USER_SERVICE_MOCK.getPort());
-        registry.add("app.internal.token", () -> "test-internal-token");
+        registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
     }
 
     @Autowired
@@ -73,6 +57,35 @@ public abstract class IntegrationTestBase {
 
     @Autowired
     protected PaymentRepository paymentRepository;
+
+    @Autowired
+    protected ObjectMapper objectMapper;
+
+    public List<PaymentCompletedEvent> consumePaymentCompletedEvents(Predicate<PaymentCompletedEvent> matches) {
+        Properties props = new Properties();
+        props.put("bootstrap.servers", KAFKA.getBootstrapServers());
+        props.put("group.id", "it-consumer-" + UUID.randomUUID());
+        props.put("auto.offset.reset", "earliest");
+        props.put("enable.auto.commit", "false");
+        props.put("key.deserializer", StringDeserializer.class.getName());
+        props.put("value.deserializer", StringDeserializer.class.getName());
+
+        List<PaymentCompletedEvent> values = new ArrayList<>();
+        try (KafkaConsumer<String, String> consumer = new KafkaConsumer<>(props)) {
+            consumer.subscribe(List.of(PAYMENT_EVENTS_TOPIC));
+            await()
+                    .atMost(Duration.ofSeconds(45))
+                    .pollInterval(Duration.ofMillis(500))
+                    .until(() -> {
+                        for (ConsumerRecord<String, String> record
+                                : consumer.poll(Duration.ofMillis(500)).records(PAYMENT_EVENTS_TOPIC)) {
+                            values.add(objectMapper.readValue(record.value(), PaymentCompletedEvent.class));
+                        }
+                        return values.stream().anyMatch(matches);
+                    });
+        }
+        return values.stream().filter(matches).toList();
+    }
 
     @BeforeEach
     void clearPayments() {

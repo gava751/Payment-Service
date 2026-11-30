@@ -23,17 +23,18 @@ public class PaymentEventPublisher {
     }
 
     public void publish(PaymentEntity payment) {
-        CreatePaymentEvent event = new CreatePaymentEvent(
+        PaymentCompletedEvent event = new PaymentCompletedEvent(
+                PaymentCompletedEvent.PAYMENT_COMPLETED,
                 payment.getId(), payment.getOrderId(), payment.getUserId(),
                 payment.getStatus(), payment.getTimestamp(), payment.getPaymentAmount());
         String payload = objectMapper.writeValueAsString(event);
         kafkaTemplate.send(paymentEventsTopic, event.orderId(), payload)
                 .whenComplete((result, ex) -> {
                     if (ex != null) {
-                        log.error("Failed to send CreatePaymentEvent for payment {} to order {}: {}",
+                        log.error("Failed to send PaymentCompletedEvent for payment {} to order {}: {}",
                                 event.paymentId(), event.orderId(), ex.getMessage());
                     } else {
-                        log.info("CreatePaymentEvent sent for payment {} to order {} with status {}",
+                        log.info("PaymentCompletedEvent sent for payment {} to order {} with status {}",
                                 event.paymentId(), event.orderId(), event.status());
                     }
                 });

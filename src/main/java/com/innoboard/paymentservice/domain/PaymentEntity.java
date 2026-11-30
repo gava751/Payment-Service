@@ -24,7 +24,7 @@ public class PaymentEntity {
     private String orderId;
 
     @Field("user_id")
-    private String userId;
+    private Long userId;
 
     @Field("status")
     private PaymentStatus status;
