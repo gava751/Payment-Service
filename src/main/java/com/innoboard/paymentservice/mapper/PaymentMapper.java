@@ -13,6 +13,7 @@ public interface PaymentMapper {
     @Mapping(target = "userId", ignore = true)
     @Mapping(target = "status", ignore = true)
     @Mapping(target = "timestamp", ignore = true)
+    @Mapping(target = "eventSent", ignore = true)
     PaymentEntity toEntity(CreatePaymentRequest request);
 
     PaymentResponse toResponse(PaymentEntity entity);

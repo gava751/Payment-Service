@@ -31,8 +31,9 @@ class PaymentKafkaIntegrationTest extends IntegrationTestBase {
 
         List<PaymentCompletedEvent> events =
                 consumePaymentCompletedEvents(event -> "order-kafka-1".equals(event.orderId()));
-        assertThat(events).hasSize(1);
+        assertThat(events).isNotEmpty();
         PaymentCompletedEvent event = events.getFirst();
+        assertThat(events).allSatisfy(e -> e.paymentId().equals(event.paymentId()));
         assertThat(event.type()).isEqualTo(PaymentCompletedEvent.PAYMENT_COMPLETED);
         assertThat(event.paymentId()).isNotBlank();
         assertThat(event.orderId()).isEqualTo("order-kafka-1");

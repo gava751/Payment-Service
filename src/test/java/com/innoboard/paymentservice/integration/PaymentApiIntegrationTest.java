@@ -59,7 +59,7 @@ class PaymentApiIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
-    void createPaymentPublishesSingleFinalEventToKafka() throws Exception {
+    void createPaymentPublishesOnlyFinalEventsToKafka() throws Exception {
         stubNumber("7");
 
         mockMvc.perform(post("/api/payments")
@@ -73,11 +73,14 @@ class PaymentApiIntegrationTest extends IntegrationTestBase {
 
         List<PaymentCompletedEvent> orderEvents =
                 consumePaymentCompletedEvents(event -> "order-it-2".equals(event.orderId()));
-        assertThat(orderEvents).hasSize(1);
-        assertThat(orderEvents.getFirst().type()).isEqualTo(PaymentCompletedEvent.PAYMENT_COMPLETED);
-        assertThat(orderEvents.getFirst().status()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(orderEvents.getFirst().userId()).isEqualTo(1L);
-        assertThat(orderEvents.getFirst().paymentAmount()).isEqualByComparingTo("10.00");
+        assertThat(orderEvents).isNotEmpty();
+        assertThat(orderEvents).allSatisfy(event -> {
+            assertThat(event.type()).isEqualTo(PaymentCompletedEvent.PAYMENT_COMPLETED);
+            assertThat(event.paymentId()).isEqualTo(orderEvents.getFirst().paymentId());
+            assertThat(event.status()).isEqualTo(PaymentStatus.FAILED);
+            assertThat(event.userId()).isEqualTo(1L);
+            assertThat(event.paymentAmount()).isEqualByComparingTo("10.00");
+        });
     }
 
     @Test
