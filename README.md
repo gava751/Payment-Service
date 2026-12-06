@@ -103,6 +103,17 @@ If the API stays unavailable, the payment is marked `FAILED` and the event is
 published, so a payment never gets stuck in `PENDING`. Date-range sums count
 `SUCCESS` payments only.
 
+A second payment for the same order is rejected with 409 while a `PENDING` or
+`SUCCESS` payment exists (backed by partial unique indexes in MongoDB and an
+application-level check); after a `FAILED` payment the order can be paid
+again. The service trusts `orderId` — it does not verify that the order
+belongs to the payer; ownership is enforced by the Order Service and its
+idempotent event consumer.
+
+Writes rely on single-document atomicity: this deployment runs standalone
+MongoDB without a replica set, so `MongoTransactionManager` is unavailable.
+The same reason is documented in the JavaDoc of the write path.
+
 ## Kafka (Task: Kafka)
 
 Kafka runs in Docker (KRaft, `apache/kafka:4.0.0`). After a payment reaches a
@@ -117,19 +128,27 @@ for `PENDING` payments.
 ```
 
 Order Service consumes this topic and moves the order status
-(`SUCCESS` → `PAID`, `FAILED` → `CANCELLED`, only from `NEW`); records with
-unknown `type` or unknown status are skipped.
+(`SUCCESS` → `PAID`, `FAILED` → `PAYMENT_FAILED`, only from `NEW`); records
+with unknown `type` or unknown status are dead-lettered by the consumer.
 
 Kafka delivery is at-least-once and publishing is not atomic with the Mongo
 save (standalone MongoDB has no transactions to coordinate across systems).
-If a send fails, it is logged; the caller can retry the flow via the
-random-number re-finalization path.
+Every final payment carries an `event_sent` flag that is set only after a
+successful send. A scheduled recovery job (`PaymentRecoveryJob`)
+re-finalizes `PENDING` payments older than `PENDING_STALE_DURATION` (a crash
+between save and finalization can no longer leave a payment pending forever)
+and republishes results whose `event_sent` flag is still false, so a failed
+Kafka send is retried instead of being lost. The consumer is idempotent for
+already processed orders, so at-least-once redelivery is safe.
 
 All settings are provided via environment variables. Local values live in an
 ignored `.env` (see `.env.example`):
 
 | Variable         | Default (local)                              | Description                    |
 |------------------|----------------------------------------------|--------------------------------|
+| `EVENT_RESEND_DELAY`   | `PT30S`                                | Recovery job: unsent-event republication interval |
+| `PENDING_RECHECK_DELAY` | `PT30S`                               | Recovery job: stale-PENDING re-check interval     |
+| `PENDING_STALE_DURATION` | `PT1M`                               | A PENDING payment older than this is re-finalized |
 | `MONGO_URI`      | `mongodb://localhost:27017/payment_service`  | MongoDB connection URI         |
 | `SERVER_PORT`    | `8084`                                       | HTTP port                      |
 | `AUTH_SERVICE_URL` | `http://localhost:8081`                    | auth-service base URL (JWKS)   |

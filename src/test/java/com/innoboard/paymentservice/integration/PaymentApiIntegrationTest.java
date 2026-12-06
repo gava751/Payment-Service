@@ -1,7 +1,5 @@
 package com.innoboard.paymentservice.integration;
 
-import com.github.tomakehurst.wiremock.WireMockServer;
-import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.innoboard.paymentservice.domain.PaymentEntity;
 import com.innoboard.paymentservice.domain.PaymentStatus;
 import com.innoboard.paymentservice.event.PaymentCompletedEvent;
@@ -9,50 +7,16 @@ import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.security.core.authority.SimpleGrantedAuthority;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class PaymentApiIntegrationTest extends IntegrationTestBase {
-
-    static final WireMockServer RANDOM_API = new WireMockServer(WireMockConfiguration.options().dynamicPort());
-
-    static {
-        RANDOM_API.start();
-    }
-
-    @DynamicPropertySource
-    static void externalDependencies(DynamicPropertyRegistry registry) {
-        registry.add("app.services.random-number-url", RANDOM_API::baseUrl);
-    }
-
-    @BeforeEach
-    void resetRandomApi() {
-        RANDOM_API.resetAll();
-    }
-
-    private RequestPostProcessor userToken(long userId) {
-        return jwt()
-                .jwt(jwt -> jwt.claim("user_id", userId))
-                .authorities(new SimpleGrantedAuthority("ROLE_USER"));
-    }
-
-    private RequestPostProcessor adminToken(long userId) {
-        return jwt()
-                .jwt(jwt -> jwt.claim("user_id", userId))
-                .authorities(new SimpleGrantedAuthority("ROLE_ADMIN"));
-    }
 
     private void stubNumber(String body) {
         stubFailure(200, body);
@@ -130,7 +94,7 @@ class PaymentApiIntegrationTest extends IntegrationTestBase {
                 .andExpect(jsonPath("$.status").value("PENDING"));
 
         await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(500))
-                .until(() -> paymentRepository.findPayments(1L, null, null,
+                .until(() -> paymentRepository.findPayments(1L, "order-it-3", null,
                         org.springframework.data.domain.PageRequest.of(0, 10)).stream()
                         .allMatch(p -> p.getStatus() == PaymentStatus.FAILED));
     }
@@ -354,6 +318,113 @@ class PaymentApiIntegrationTest extends IntegrationTestBase {
         List<PaymentEntity> all = paymentRepository.findAll();
         assertThat(all).hasSize(1);
         return all.getFirst().getId();
+    }
+
+
+    @Test
+    void secondPaymentForTheSameOrderIsRejectedWithConflict() throws Exception {
+        stubNumber("42");
+
+        mockMvc.perform(post("/api/payments").with(userToken(1L))
+                        .contentType("application/json")
+                        .content("{\"orderId\":\"order-dup-1\",\"paymentAmount\":10.00}"))
+                .andExpect(status().isAccepted());
+
+        mockMvc.perform(post("/api/payments").with(userToken(1L))
+                        .contentType("application/json")
+                        .content("{\"orderId\":\"order-dup-1\",\"paymentAmount\":10.00}"))
+                .andExpect(status().isConflict());
+
+        await().atMost(Duration.ofSeconds(10))
+                .until(() -> paymentRepository.findAll().stream()
+                        .anyMatch(p -> "order-dup-1".equals(p.getOrderId())
+                                && p.getStatus() != PaymentStatus.PENDING));
+
+        mockMvc.perform(post("/api/payments").with(userToken(1L))
+                        .contentType("application/json")
+                        .content("{\"orderId\":\"order-dup-1\",\"paymentAmount\":10.00}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message")
+                        .value("A PENDING or SUCCESS payment for order order-dup-1 already exists"));
+    }
+
+    @Test
+    void paymentCanBeRetriedAfterFailure() throws Exception {
+        stubFailure(500, "random api down");
+
+        mockMvc.perform(post("/api/payments").with(userToken(1L))
+                        .contentType("application/json")
+                        .content("{\"orderId\":\"order-retry-1\",\"paymentAmount\":10.00}"))
+                .andExpect(status().isAccepted());
+
+        await().atMost(Duration.ofSeconds(10))
+                .until(() -> paymentRepository.findAll().stream()
+                        .anyMatch(p -> "order-retry-1".equals(p.getOrderId())
+                                && p.getStatus() == PaymentStatus.FAILED));
+
+        stubNumber("84");
+        mockMvc.perform(post("/api/payments").with(userToken(1L))
+                        .contentType("application/json")
+                        .content("{\"orderId\":\"order-retry-1\",\"paymentAmount\":10.00}"))
+                .andExpect(status().isAccepted());
+    }
+
+    @Test
+    void missingSummaryParameterReturnsBadRequest() throws Exception {
+        mockMvc.perform(get("/api/payments/users/{userId}/summary", 1L)
+                        .with(userToken(1L))
+                        .param("from", "2026-01-01T00:00:00Z"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message")
+                        .value("Missing required parameter 'to'"));
+    }
+
+    @Test
+    void recoveryJobRepublishesResultWithUnconfirmedDelivery() throws Exception {
+        stubNumber("42");
+
+        mockMvc.perform(post("/api/payments").with(userToken(1L))
+                        .contentType("application/json")
+                        .content("{\"orderId\":\"order-recover-1\",\"paymentAmount\":10.00}"))
+                .andExpect(status().isAccepted());
+
+        String paymentId = await().atMost(Duration.ofSeconds(10))
+                .until(() -> paymentRepository.findAll().stream()
+                                .filter(p -> "order-recover-1".equals(p.getOrderId()))
+                                .filter(p -> p.getStatus() != PaymentStatus.PENDING)
+                                .filter(PaymentEntity::isEventSent)
+                                .findFirst(),
+                        java.util.Optional::isPresent)
+                .get().getId();
+
+        PaymentEntity payment = paymentRepository.findById(paymentId).orElseThrow();
+        payment.setEventSent(false);
+        paymentRepository.save(payment);
+
+        List<PaymentCompletedEvent> events = consumePaymentCompletedEvents(
+                event -> "order-recover-1".equals(event.orderId()));
+        assertThat(events).hasSizeGreaterThanOrEqualTo(2);
+        assertThat(events).allSatisfy(event -> {
+            assertThat(event.paymentId()).isEqualTo(paymentId);
+            assertThat(event.status()).isEqualTo(PaymentStatus.SUCCESS);
+        });
+    }
+
+    @Test
+    void recoveryJobRefinalizesStalePendingPayment() throws Exception {
+        paymentRepository.save(payment(1L, "order-stale-1", PaymentStatus.PENDING,
+                Instant.now().minusSeconds(30), "10.00"));
+        stubNumber("7");
+
+        await().atMost(Duration.ofSeconds(10))
+                .until(() -> paymentRepository.findAll().stream()
+                        .anyMatch(p -> "order-stale-1".equals(p.getOrderId())
+                                && p.getStatus() == PaymentStatus.FAILED));
+
+        List<PaymentCompletedEvent> events = consumePaymentCompletedEvents(
+                event -> "order-stale-1".equals(event.orderId()));
+        assertThat(events).hasSize(1);
+        assertThat(events.getFirst().status()).isEqualTo(PaymentStatus.FAILED);
     }
 
     private PaymentEntity payment(Long userId, String orderId, PaymentStatus status, String amount) {

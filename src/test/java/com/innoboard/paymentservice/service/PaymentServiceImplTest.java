@@ -5,6 +5,7 @@ import com.innoboard.paymentservice.domain.PaymentStatus;
 import com.innoboard.paymentservice.dto.CreatePaymentRequest;
 import com.innoboard.paymentservice.dto.PaymentResponse;
 import com.innoboard.paymentservice.exception.InvalidDateRangeException;
+import com.innoboard.paymentservice.exception.PaymentAlreadyExistsException;
 import com.innoboard.paymentservice.exception.PaymentNotFoundException;
 import com.innoboard.paymentservice.mapper.PaymentMapper;
 import com.innoboard.paymentservice.repository.PaymentRepository;
@@ -30,6 +31,8 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -77,6 +80,8 @@ class PaymentServiceImplTest {
     @Test
     void createPaymentUsesJwtUserIdSavesPendingAndTriggersFinalization() {
         CreatePaymentRequest request = request();
+        when(paymentRepository.existsByOrderIdAndStatusIn("order-1",
+                List.of(PaymentStatus.PENDING, PaymentStatus.SUCCESS))).thenReturn(false);
         when(paymentMapper.toEntity(request)).thenReturn(entity(request));
         when(paymentRepository.save(any(PaymentEntity.class))).thenAnswer(invocation -> {
             PaymentEntity saved = invocation.getArgument(0);
@@ -98,6 +103,34 @@ class PaymentServiceImplTest {
         assertThat(saveCaptor.getValue().getUserId()).isEqualTo(USER_ID);
         assertThat(saveCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.PENDING);
         verify(finalizationProcessor).finalizePayment("pay-1");
+    }
+
+    @Test
+    void createPaymentRejectsDuplicatePendingOrSuccessfulPayment() {
+        when(paymentRepository.existsByOrderIdAndStatusIn("order-1",
+                List.of(PaymentStatus.PENDING, PaymentStatus.SUCCESS))).thenReturn(true);
+
+        assertThatThrownBy(() -> paymentService.createPayment(USER_ID, request()))
+                .isInstanceOf(PaymentAlreadyExistsException.class)
+                .hasMessage("A PENDING or SUCCESS payment for order order-1 already exists");
+
+        verifyNoInteractions(paymentMapper, finalizationProcessor);
+        verify(paymentRepository, never()).save(any(PaymentEntity.class));
+    }
+
+    @Test
+    void createPaymentPropagatesSaveFailureWithoutFinalizing() {
+        when(paymentRepository.existsByOrderIdAndStatusIn("order-1",
+                List.of(PaymentStatus.PENDING, PaymentStatus.SUCCESS))).thenReturn(false);
+        when(paymentMapper.toEntity(request())).thenReturn(entity(request()));
+        doThrow(new IllegalStateException("mongo down"))
+                .when(paymentRepository).save(any(PaymentEntity.class));
+
+        assertThatThrownBy(() -> paymentService.createPayment(USER_ID, request()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("mongo down");
+
+        verifyNoInteractions(finalizationProcessor);
     }
 
     @Test

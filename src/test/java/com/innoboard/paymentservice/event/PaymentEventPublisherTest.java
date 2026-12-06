@@ -2,6 +2,7 @@ package com.innoboard.paymentservice.event;
 
 import com.innoboard.paymentservice.domain.PaymentEntity;
 import com.innoboard.paymentservice.domain.PaymentStatus;
+import com.innoboard.paymentservice.repository.PaymentRepository;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
@@ -19,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -30,11 +32,14 @@ class PaymentEventPublisherTest {
     @Mock
     private KafkaTemplate<String, String> kafkaTemplate;
 
+    @Mock
+    private PaymentRepository paymentRepository;
+
     private PaymentEventPublisher publisher;
 
     @BeforeEach
     void setUp() {
-        publisher = new PaymentEventPublisher(kafkaTemplate, new ObjectMapper(), PAYMENT_EVENTS_TOPIC);
+        publisher = new PaymentEventPublisher(kafkaTemplate, new ObjectMapper(), paymentRepository, PAYMENT_EVENTS_TOPIC);
     }
 
     private PaymentEntity payment(PaymentStatus status) {
@@ -66,14 +71,22 @@ class PaymentEventPublisherTest {
         assertThat(event.status()).isEqualTo(PaymentStatus.SUCCESS);
         assertThat(event.timestamp()).isEqualTo(Instant.parse("2026-11-21T12:00:00Z"));
         assertThat(event.paymentAmount()).isEqualByComparingTo("100.50");
+        ArgumentCaptor<PaymentEntity> paymentCaptor = ArgumentCaptor.forClass(PaymentEntity.class);
+        verify(paymentRepository).save(paymentCaptor.capture());
+        assertThat(paymentCaptor.getValue().isEventSent()).isTrue();
     }
 
     @Test
-    void sendFailureDoesNotThrow() {
+    void sendFailureDoesNotThrowAndKeepsPaymentUnsent() {
         when(kafkaTemplate.send(anyString(), anyString(), any(String.class)))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
 
-        assertThatCode(() -> publisher.publish(payment(PaymentStatus.FAILED)))
+        PaymentEntity payment = payment(PaymentStatus.FAILED);
+
+        assertThatCode(() -> publisher.publish(payment))
                 .doesNotThrowAnyException();
+
+        verify(paymentRepository, never()).save(any(PaymentEntity.class));
+        assertThat(payment.isEventSent()).isFalse();
     }
 }

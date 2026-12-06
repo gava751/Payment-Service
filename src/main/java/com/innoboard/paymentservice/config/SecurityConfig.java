@@ -45,14 +45,17 @@ public class SecurityConfig {
     public JwtDecoder jwtDecoder(
             @Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") String jwkSetUri) {
         NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(jwkSetUri).build();
-        OAuth2TokenValidator<Jwt> typeValidator = new JwtClaimValidator<>(TYPE_CLAIM, ACCESS_TOKEN_TYPE::equals);
-        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
-                new JwtTimestampValidator(),
-                typeValidator));
+        decoder.setJwtValidator(tokenValidator());
         return decoder;
     }
 
-    private JwtAuthenticationConverter jwtAuthenticationConverter() {
+    static OAuth2TokenValidator<Jwt> tokenValidator() {
+        return new DelegatingOAuth2TokenValidator<>(
+                new JwtTimestampValidator(),
+                new JwtClaimValidator<>(TYPE_CLAIM, ACCESS_TOKEN_TYPE::equals));
+    }
+
+    JwtAuthenticationConverter jwtAuthenticationConverter() {
         JwtGrantedAuthoritiesConverter authoritiesConverter = new JwtGrantedAuthoritiesConverter();
         authoritiesConverter.setAuthoritiesClaimName(ROLE_CLAIM);
         authoritiesConverter.setAuthorityPrefix(AUTHORITY_PREFIX);

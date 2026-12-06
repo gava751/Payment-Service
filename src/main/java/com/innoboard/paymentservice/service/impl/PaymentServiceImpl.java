@@ -5,6 +5,7 @@ import com.innoboard.paymentservice.domain.PaymentStatus;
 import com.innoboard.paymentservice.dto.CreatePaymentRequest;
 import com.innoboard.paymentservice.dto.PaymentResponse;
 import com.innoboard.paymentservice.exception.InvalidDateRangeException;
+import com.innoboard.paymentservice.exception.PaymentAlreadyExistsException;
 import com.innoboard.paymentservice.exception.PaymentNotFoundException;
 import com.innoboard.paymentservice.mapper.PaymentMapper;
 import com.innoboard.paymentservice.repository.PaymentRepository;
@@ -16,7 +17,7 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.time.Instant;
-import java.util.Objects;
+import java.util.List;
 
 @Service
 public class PaymentServiceImpl implements PaymentService {
@@ -32,9 +33,24 @@ public class PaymentServiceImpl implements PaymentService {
         this.finalizationProcessor = finalizationProcessor;
     }
 
+    /**
+     * Creates a PENDING payment and triggers asynchronous finalization. The
+     * write path relies on single-document atomicity: this deployment runs
+     * standalone MongoDB without a replica set, so MongoTransactionManager is
+     * not available and multi-document transactions cannot be used. Atomicity
+     * between the Mongo save and the Kafka publish is achieved by the
+     * {@code event_sent} flag and the scheduled recovery job instead of a
+     * transaction (see {@link PaymentFinalizationProcessor}).
+     *
+     * @throws com.innoboard.paymentservice.exception.PaymentAlreadyExistsException
+     *         when a PENDING or SUCCESS payment already exists for the order
+     */
     @Override
     public PaymentResponse createPayment(Long userId, CreatePaymentRequest request) {
-        Objects.requireNonNull(userId, "userId must be resolved from the JWT");
+        if (paymentRepository.existsByOrderIdAndStatusIn(request.orderId(),
+                List.of(PaymentStatus.PENDING, PaymentStatus.SUCCESS))) {
+            throw new PaymentAlreadyExistsException(request.orderId());
+        }
         PaymentEntity payment = paymentMapper.toEntity(request);
         payment.setUserId(userId);
         payment.setStatus(PaymentStatus.PENDING);

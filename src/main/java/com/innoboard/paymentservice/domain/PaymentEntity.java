@@ -34,4 +34,14 @@ public class PaymentEntity {
 
     @Field("payment_amount")
     private BigDecimal paymentAmount;
+
+    /**
+     * Delivery marker for the {@code PAYMENT_COMPLETED} event: set to true only
+     * after a successful Kafka send. The scheduled recovery job republishes
+     * final payments whose flag is still false, so a lost send is retried
+     * instead of being silently dropped.
+     */
+    @Builder.Default
+    @Field("event_sent")
+    private boolean eventSent = false;
 }

@@ -22,4 +22,12 @@
     <changeSet id="006-add-payments-timestamp-index" author="gava751">
         <ext:createIndex collectionName="payments" keys="{ timestamp: 1 }" options="{ name: 'idx_payments_timestamp' }"/>
     </changeSet>
+    <changeSet id="007-add-payments-order-id-pending-unique-index" author="gava751">
+        <ext:createIndex collectionName="payments" keys="{ order_id: 1 }"
+                         options="{ name: 'uq_payments_order_id_pending', unique: true, partialFilterExpression: { status: 'PENDING' } }"/>
+    </changeSet>
+    <changeSet id="008-add-payments-order-id-success-unique-index" author="gava751">
+        <ext:createIndex collectionName="payments" keys="{ order_id: 1 }"
+                         options="{ name: 'uq_payments_order_id_success', unique: true, partialFilterExpression: { status: 'SUCCESS' } }"/>
+    </changeSet>
 </databaseChangeLog>

@@ -30,6 +30,10 @@ server:
   port: ${SERVER_PORT:8084}
 
 app:
+  recovery:
+    event-resend-delay: ${EVENT_RESEND_DELAY:PT30S}
+    pending-recheck-delay: ${PENDING_RECHECK_DELAY:PT30S}
+    pending-stale-duration: ${PENDING_STALE_DURATION:PT1M}
   services:
     random-number-url: ${RANDOM_NUMBER_URL:https://www.random.org/integers/?num=1&min=0&max=1000&col=1&base=10&format=plain&rnd=new}
     connect-timeout: ${RANDOM_NUMBER_CONNECT_TIMEOUT:2s}
