@@ -1,4 +1,4 @@
-package com.innoboard.paymentservice.config;
+package com.innowise.paymentservice.config;
 
 import liquibase.Contexts;
 import liquibase.LabelExpression;

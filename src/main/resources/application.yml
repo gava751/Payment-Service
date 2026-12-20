@@ -5,17 +5,40 @@ spring:
   application:
     name: payment-service
 
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ${AUTH_SERVICE_URL:http://localhost:8081}/.well-known/jwks.json
+
   data:
     mongodb:
       auto-index-creation: false
-  mongodb:
-    uri: ${MONGO_URI:mongodb://localhost:27017/payment_service}
 
   liquibase:
     change-log: classpath:db/changelog/master.xml
 
+  kafka:
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+
 server:
   port: ${SERVER_PORT:8084}
+
+app:
+  recovery:
+    event-resend-delay: ${EVENT_RESEND_DELAY:PT30S}
+    pending-recheck-delay: ${PENDING_RECHECK_DELAY:PT30S}
+    pending-stale-duration: ${PENDING_STALE_DURATION:PT1M}
+    resend-grace-duration: ${RESEND_GRACE_DURATION:PT10S}
+  services:
+    random-number-url: ${RANDOM_NUMBER_URL:https://www.random.org/integers/?num=1&min=0&max=1000&col=1&base=10&format=plain&rnd=new}
+    connect-timeout: ${RANDOM_NUMBER_CONNECT_TIMEOUT:2s}
+    read-timeout: ${RANDOM_NUMBER_READ_TIMEOUT:5s}
+  kafka:
+    topics:
+      payment-events: ${PAYMENT_EVENTS_TOPIC:payment-events}
 
 management:
   endpoints:
