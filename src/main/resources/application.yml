@@ -14,14 +14,11 @@ spring:
   data:
     mongodb:
       auto-index-creation: false
-  mongodb:
-    uri: ${MONGO_URI:mongodb://localhost:27017/payment_service}
 
   liquibase:
     change-log: classpath:db/changelog/master.xml
 
   kafka:
-    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.apache.kafka.common.serialization.StringSerializer
@@ -34,6 +31,7 @@ app:
     event-resend-delay: ${EVENT_RESEND_DELAY:PT30S}
     pending-recheck-delay: ${PENDING_RECHECK_DELAY:PT30S}
     pending-stale-duration: ${PENDING_STALE_DURATION:PT1M}
+    resend-grace-duration: ${RESEND_GRACE_DURATION:PT10S}
   services:
     random-number-url: ${RANDOM_NUMBER_URL:https://www.random.org/integers/?num=1&min=0&max=1000&col=1&base=10&format=plain&rnd=new}
     connect-timeout: ${RANDOM_NUMBER_CONNECT_TIMEOUT:2s}

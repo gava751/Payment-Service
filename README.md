@@ -133,13 +133,21 @@ with unknown `type` or unknown status are dead-lettered by the consumer.
 
 Kafka delivery is at-least-once and publishing is not atomic with the Mongo
 save (standalone MongoDB has no transactions to coordinate across systems).
-Every final payment carries an `event_sent` flag that is set only after a
-successful send. A scheduled recovery job (`PaymentRecoveryJob`)
-re-finalizes `PENDING` payments older than `PENDING_STALE_DURATION` (a crash
-between save and finalization can no longer leave a payment pending forever)
-and republishes results whose `event_sent` flag is still false, so a failed
-Kafka send is retried instead of being lost. The consumer is idempotent for
-already processed orders, so at-least-once redelivery is safe.
+Finalization is idempotent: the terminal status is written with a conditional
+update matched only against a still-`PENDING` document, so a repeated or
+concurrent finalization (recovery job, second instance) can never overwrite
+the first result or publish a conflicting event.
+
+Every final payment carries an `event_sent` flag that is set by an atomic
+single-field update only after a successful send. A scheduled recovery job
+(`PaymentRecoveryJob`) re-finalizes `PENDING` payments older than
+`PENDING_STALE_DURATION` (a crash between save and finalization can no longer
+leave a payment pending forever) and republishes results whose `event_sent`
+flag is still false, but only after a grace period past `finalized_at`
+(`RESEND_GRACE_DURATION`) — a send that is still in flight is not duplicated.
+Each payment is processed independently (one failure does not stop the rest),
+and the resend query is backed by a partial index. The consumer is idempotent
+for already processed orders, so at-least-once redelivery is safe.
 
 All settings are provided via environment variables. Local values live in an
 ignored `.env` (see `.env.example`):
@@ -149,12 +157,13 @@ ignored `.env` (see `.env.example`):
 | `EVENT_RESEND_DELAY`   | `PT30S`                                | Recovery job: unsent-event republication interval |
 | `PENDING_RECHECK_DELAY` | `PT30S`                               | Recovery job: stale-PENDING re-check interval     |
 | `PENDING_STALE_DURATION` | `PT1M`                               | A PENDING payment older than this is re-finalized |
-| `MONGO_URI`      | `mongodb://localhost:27017/payment_service`  | MongoDB connection URI         |
+| `RESEND_GRACE_DURATION` | `PT10S`                              | Resend only results finalized earlier than now minus this |
+| `MONGO_URI`      | — (docker profile only)                      | MongoDB connection URI (compose sets it) |
 | `SERVER_PORT`    | `8084`                                       | HTTP port                      |
 | `AUTH_SERVICE_URL` | `http://localhost:8081`                    | auth-service base URL (JWKS)   |
-| `MONGO_USER`     | — (no default, required)                     | Mongo user for docker compose  |
-| `MONGO_PASSWORD` | — (no default, required)                     | Mongo password for compose     |
-| `MONGO_DB`       | — (no default, required)                     | Mongo database for compose     |
+| `MONGO_USER`     | — (no default, required)                     | Mongo user (compose + local profile) |
+| `MONGO_PASSWORD` | — (no default, required)                     | Mongo password (compose + local profile) |
+| `MONGO_DB`       | — (no default, required)                     | Mongo database (compose + local profile) |
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:29092`                   | Kafka brokers (EXTERNAL listener of the dev compose) |
 | `PAYMENT_EVENTS_TOPIC` | `payment-events`                        | PAYMENT_COMPLETED event topic  |
 | `RANDOM_NUMBER_URL` | random.org integers endpoint               | External random number API     |
@@ -171,17 +180,31 @@ can reach them:
 docker compose up -d payment-mongo payment-kafka
 ```
 
-Then run the app locally (JWT validation requires a running auth-service):
+Then run the app locally with the `local` profile (JWT validation requires a
+running auth-service):
 
 ```bash
 cp .env.example .env
-set -a; source .env; set +a   # MONGO_USER, MONGO_PASSWORD, ...
+set -a; source .env; set +a   # MONGO_USER, MONGO_PASSWORD, MONGO_DB, ...
 export JAVA_HOME=/path/to/jdk-25
 ./mvnw spring-boot:run
 ```
 
-`MONGO_URI` defaults to `mongodb://localhost:27017/payment_service`,
-`AUTH_SERVICE_URL` points at the locally running auth-service.
+The `local` profile builds the Mongo URI from `MONGO_USER` / `MONGO_PASSWORD`
+/ `MONGO_DB` (the dev compose Mongo has auth enabled, so the connection string
+is `mongodb://<user>:<pass>@localhost:27017/<db>?authSource=admin`);
+`AUTH_SERVICE_URL` points at the locally running auth-service. The `docker`
+profile takes `MONGO_URI` and `payment-kafka:9092` from the compose
+environment.
+
+## Profiles
+
+- `application.yml` — shared settings (server, security, Liquibase, Kafka
+  serializers, recovery timeouts);
+- `application-local.yml` — host-specific addresses for running the app on the
+  host against the dev compose (`localhost` Mongo/Kafka, random.org);
+- `application-docker.yml` — in-container addresses
+  (`MONGO_URI`, `payment-kafka:9092`).
 
 ## Running with docker compose
 

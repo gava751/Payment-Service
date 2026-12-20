@@ -30,4 +30,8 @@
         <ext:createIndex collectionName="payments" keys="{ order_id: 1 }"
                          options="{ name: 'uq_payments_order_id_success', unique: true, partialFilterExpression: { status: 'SUCCESS' } }"/>
     </changeSet>
+    <changeSet id="009-add-payments-unsent-index" author="gava751">
+        <ext:createIndex collectionName="payments" keys="{ finalized_at: 1 }"
+                         options="{ name: 'idx_payments_unsent', partialFilterExpression: { event_sent: false } }"/>
+    </changeSet>
 </databaseChangeLog>
